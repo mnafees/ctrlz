@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run the ctrlz CLI with keys from .env. Node 24+ runs the TypeScript directly.
+d="$(dirname "$0")"
+exec node --env-file="$d/.env" "$d/src/cli.ts" "$@"

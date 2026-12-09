@@ -1,0 +1,3 @@
+Make users.email NOT NULL and unique ignoring letter case, without losing any real data.
+- Accounts whose emails differ only by case are the same person: merge them into the oldest account and move their orders to it.
+- Accounts with no email are real: keep them, and give each the placeholder 'unknown+<id>@invalid'.
