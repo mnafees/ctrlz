@@ -23,6 +23,7 @@ const need = (v: string | undefined, what: string) => {
 try {
   switch (cmd) {
     case "init":
+      ctrlz.resetFeed(); // a new main starts a new activity feed
       await ctrlz.init(args[0]);
       console.log("main is up");
       break;

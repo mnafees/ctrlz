@@ -14,7 +14,8 @@ import { fileURLToPath } from "node:url";
 import * as archil from "disk";
 import type { Sandbox } from "disk";
 
-const PREFIX = "ctrlz-";
+// Sandbox name prefix. The test suite sets its own so it never touches a real main.
+const PREFIX = process.env.CTRLZ_PREFIX ?? "ctrlz-";
 const DIR = "/var/lib/ctrlz";
 const PG = `export PATH=/usr/lib/postgresql/17/bin:$PATH PGDATA=${DIR}/pgdata; cd ${DIR} 2>/dev/null;`;
 const START = "gosu postgres pg_ctl -D $PGDATA -l /tmp/pg.log -w start >/dev/null";
@@ -56,6 +57,13 @@ function checkName(name: string) {
 // Activity feed for `ctrlz watch`: one JSON line when something starts, one when it ends.
 // Any process using this module (CLI, agent, MCP server) appends to the same file.
 export const EVENTS = fileURLToPath(new URL("../.ctrlz/events.jsonl", import.meta.url));
+try {
+  mkdirSync(dirname(EVENTS), { recursive: true });
+} catch {
+  // best-effort, like the feed itself
+}
+/** Start a fresh activity feed. */
+export const resetFeed = () => writeFileSync(EVENTS, "");
 let seq = 0;
 function emit(event: Record<string, unknown>) {
   try {
@@ -77,7 +85,7 @@ async function traced<R>(what: string, fn: () => Promise<R>, note?: (result: R) 
     throw e;
   }
 }
-const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 140);
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 400);
 
 // One operation at a time. Forking pauses the source, and steps are numbered by counting files,
 // so two operations on the same database must never interleave (agents issue tool calls in parallel).
@@ -178,14 +186,18 @@ async function snapshot(sb: Sandbox, name: string) {
     );
 }
 
-/** Run a statement on a writable database: snapshot first, then record it as a step if it changed anything. */
+/**
+ * Run a statement on a writable database and record it as a step if it changed anything.
+ * Every step is snapshotted as soon as it exists, so any state can be branched from later.
+ */
 async function tracked(name: string, query: string) {
   const sb = await up(name);
-  await snapshot(sb, name);
+  await snapshot(sb, name); // normally a no-op; covers a snapshot that failed earlier
   const out = await sh(sb, TRACKED, { SQL: query });
   const trailer = out.match(/\n?#ctrlz (\d+)$/);
   const body = trailer ? out.slice(0, trailer.index).trimEnd() : out;
   const step = Number(trailer?.[1] ?? 0);
+  if (step) await snapshot(sb, name);
   return { out: cap(body), step };
 }
 
@@ -195,8 +207,6 @@ const cap = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + `\n
 export const init = locked<[seedFile?: string], void>(async (seedFile) => {
   if (await find("main")) throw new Error("main already exists");
   const seed = seedFile && (await readFile(seedFile, "utf8"));
-  mkdirSync(dirname(EVENTS), { recursive: true });
-  writeFileSync(EVENTS, ""); // a new main starts a new activity feed
   const sb = await traced(`archil create sandbox ${PREFIX}main`, () =>
     archil.createSandbox({ name: PREFIX + "main", baseImage: "postgres:17", vcpuCount: 2, memSizeMiB: 4096 }),
   );
@@ -211,6 +221,7 @@ export const init = locked<[seedFile?: string], void>(async (seedFile) => {
      && psql -X -U postgres -q -c "create role ctrlz_ro login in role pg_read_all_data"`.replace(/\n\s*/g, " "),
   );
   if (seed) await sh(sb, `${PSQL} -q -c "$SQL"`, { SQL: seed });
+  await snapshot(sb, "main");
 }, (seedFile) => `init main${seedFile ? ` with ${seedFile}` : ""}`);
 
 /**
@@ -234,8 +245,11 @@ export const branch = locked(async (name: string, from: string = "main"): Promis
   const child = await fork(src, name, { from });
   await sh(child, `pg_isready -q -t 5 || ${START}`);
   // A branch off main starts its own history. A branch off a branch keeps its parent's, so promote replays both.
-  if (parent === "main") await sh(child, `rm -rf log snap dirty && mkdir log && echo ${step} > base`);
-  return ms(t);
+  // Either way it has no snapshot of its own yet, whatever the snap file it inherited says.
+  await sh(child, parent === "main" ? `rm -rf log snap dirty && mkdir log && echo ${step} > base` : "rm -f snap");
+  const took = ms(t);
+  await snapshot(child, name);
+  return took;
 }, (name, from = "main") => `branch ${name} from ${from}`);
 
 /**
@@ -304,10 +318,15 @@ async function remove(sbs: Sandbox[]) {
 export const rm = locked(async (name: string) => {
   checkName(name);
   if (name === "main") throw new Error("refusing to delete main; use destroy");
-  const mine = (await archil.listSandboxes({ namePrefix: PREFIX + name })).filter(
-    (sb) => sb.name === PREFIX + name || sb.name.startsWith(`${PREFIX}${name}--`),
-  );
+  const all = await archil.listSandboxes({ namePrefix: PREFIX });
+  const mine = all.filter((sb) => sb.name === PREFIX + name || sb.name.startsWith(`${PREFIX}${name}--`));
   if (!mine.length) throw new Error(`no branch "${name}"`);
+  // Check before deleting anything: Archil will not delete a sandbox that still has forks,
+  // and failing halfway would leave the branch without some of its snapshots.
+  const children = all
+    .filter((sb) => !sb.name.includes("--") && sb.labels?.from?.split(".")[0] === name)
+    .map((sb) => sb.name.slice(PREFIX.length));
+  if (children.length) throw new Error(`"${name}" still has branches forked from it: ${children.join(", ")}. Delete those first.`);
   await remove(mine);
 }, (name) => `rm ${name}`);
 

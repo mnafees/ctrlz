@@ -58,18 +58,58 @@ function activity(width: number, height: number, tick: number): string[] {
       // a line still being written
     }
   }
-  return [...byId.values()].slice(-height).map((e) => {
-    const time = new Date(e.t).toTimeString().slice(0, 8);
-    const low = e.what.startsWith("archil "); // an Archil API call made on behalf of the operation above it
-    const running = e.ok === undefined;
-    // An operation with no end line for 5 minutes belonged to a process that died.
-    const stale = running && Date.now() - e.t > 300_000;
-    const mark = stale ? c.dim("?") : running ? c.cyan(SPIN[tick % SPIN.length]!) : e.ok ? c.green("✓") : c.red("✗");
-    const took = running ? (stale ? "" : `${((Date.now() - e.t) / 1000).toFixed(1)} s`) : `${e.ms} ms`;
-    const tail = [e.note && fit(e.note, Math.min(e.note.length, 48)), took].filter(Boolean).join("  ");
-    const text = fit((low ? "   " : "") + e.what, Math.max(10, width - 16 - tail.length));
-    return ` ${c.dim(time)} ${mark} ${low ? c.dim(text) : text} ${e.ok === false ? c.red(tail) : c.dim(tail)}`;
-  });
+  // Each entry is one or more screen lines. Fill the pane from the newest entry backwards.
+  const out: string[] = [];
+  for (const e of [...byId.values()].reverse()) {
+    const entry = render(e, width, tick);
+    if (out.length + entry.length > height) break;
+    out.unshift(...entry);
+  }
+  return out;
+}
+
+/** Break text into lines of at most `width` characters, at spaces where possible. */
+function wrap(text: string, width: number): string[] {
+  const lines: string[] = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    let rest = word;
+    while ((line ? line.length + 1 : 0) + rest.length > width) {
+      if (line) {
+        lines.push(line);
+        line = "";
+      } else {
+        lines.push(rest.slice(0, width)); // a single word longer than the line
+        rest = rest.slice(width);
+      }
+    }
+    line = line ? `${line} ${rest}` : rest;
+  }
+  if (line) lines.push(line);
+  return lines.length ? lines : [""];
+}
+
+/** One feed entry: the operation, wrapped, with its duration at the end of the first line. */
+function render(e: Event, width: number, tick: number): string[] {
+  const time = new Date(e.t).toTimeString().slice(0, 8);
+  const low = e.what.startsWith("archil "); // an Archil API call made on behalf of the operation above it
+  const running = e.ok === undefined;
+  // An operation with no end line for 5 minutes belonged to a process that died.
+  const stale = running && Date.now() - e.t > 300_000;
+  const mark = stale ? c.dim("?") : running ? c.cyan(SPIN[tick % SPIN.length]!) : e.ok ? c.green("✓") : c.red("✗");
+  const took = running ? (stale ? "" : `${((Date.now() - e.t) / 1000).toFixed(1)} s`) : `${e.ms} ms`;
+  const failed = e.ok === false;
+  const tail = [!failed && e.note, took].filter(Boolean).join("  ");
+  const indent = low ? 3 : 0;
+  const gutter = 12 + indent; // " HH:MM:SS ✓ " plus the indent of an Archil call
+  const room = Math.max(20, width - gutter - tail.length - 2);
+  const tint = (t: string) => (low ? c.dim(t) : t);
+  const [first = "", ...more] = wrap(e.what, room);
+  const lines = [` ${c.dim(time)} ${mark} ${" ".repeat(indent)}${tint(first.padEnd(room))} ${c.dim(tail)}`];
+  for (const l of more) lines.push(" ".repeat(gutter) + tint(l));
+  // An error gets its full message underneath, not squeezed in beside the duration.
+  if (failed && e.note) for (const l of wrap(e.note, Math.max(20, width - gutter - 1))) lines.push(" ".repeat(gutter) + c.red(l));
+  return lines;
 }
 
 export async function watch() {

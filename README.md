@@ -129,7 +129,7 @@ Postgres 17 runs in an Archil sandbox, and its data directory sits on the sandbo
 
 A branch is `sandbox.fork()`. Archil checkpoints the disk, makes a writable branch of it, and brings the machine's memory along. What comes back is a second Postgres that is already running with the same data. Nothing gets restored or replayed.
 
-A snapshot is the same fork, paused straight away. A paused sandbox keeps its disk and memory but isn't billed for compute. ctrlz takes one before each change to a branch, and rewinding is just forking that paused snapshot.
+A snapshot is the same fork, paused straight away. A paused sandbox keeps its disk and memory but isn't billed for compute. ctrlz takes one when a branch is created and after every change to it, and rewinding is just forking that paused snapshot.
 
 ```mermaid
 sequenceDiagram
@@ -177,7 +177,7 @@ Rough timings on the demo database, on a 2 vCPU / 4 GiB sandbox:
 npm test
 ```
 
-This takes about 90 seconds and runs against real sandboxes. It makes its own `main`, so it won't start if you already have one.
+This takes about two minutes and runs against real sandboxes. It uses its own sandbox names, so it leaves your `main` alone.
 
 ## License
 

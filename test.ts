@@ -1,10 +1,14 @@
 // End-to-end check against real Archil sandboxes. Run: npm test
-// It creates and destroys its own main, so it refuses to run while one exists.
+// It uses its own sandbox name prefix (set by the npm script), so it never touches a real main.
 import assert from "node:assert/strict";
 import * as ctrlz from "./src/ctrlz.ts";
 
+if (!process.env.CTRLZ_PREFIX) {
+  console.error("Run this with npm test. Without CTRLZ_PREFIX it would create and destroy the real main.");
+  process.exit(1);
+}
 if ((await ctrlz.list()).length) {
-  console.error("ctrlz sandboxes already exist. Run ./ctrlz destroy first; this test would overwrite main.");
+  console.error(`Sandboxes named ${process.env.CTRLZ_PREFIX}* are left over from an earlier run. Delete them first.`);
   process.exit(1);
 }
 
@@ -50,6 +54,12 @@ try {
   assert.equal(await ctrlz.promote("t-r1"), 2);
   assert.equal(await count("main"), 1);
   check("promote applies a rewound branch to main");
+
+  await ctrlz.branch("t-rr", "t-r1@1");
+  assert.equal(await count("t-rr"), 0, "a rewound branch can itself be rewound to the step it started from");
+  await assert.rejects(ctrlz.rm("t-r1"), /still has branches forked from it: t-rr/);
+  assert((await ctrlz.list()).some((r) => r.name === "t-r1@1"), "a refused rm deletes nothing");
+  check("a rewound branch can be rewound, and rm refuses a branch with children");
 
   await assert.rejects(ctrlz.promote("t-a"), /main has changed/);
   check("promote refuses a branch that started from an older main");

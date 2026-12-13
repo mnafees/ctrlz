@@ -17,7 +17,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --env-file=.env test.ts"
+    "test": "CTRLZ_PREFIX=ctrlztest- node --env-file=.env test.ts"
   },
   "license": "MIT"
 }
