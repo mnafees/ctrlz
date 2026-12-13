@@ -1,4 +1,12 @@
 #!/bin/sh
 # Run the ctrlz CLI with keys from .env. Node 24+ runs the TypeScript directly.
-d="$(dirname "$0")"
+d="$(cd "$(dirname "$0")" && pwd)"
+
+# `ctrlz claude`: Claude Code with the ctrlz tools and nothing else.
+# No built-in tools (no shell, no file reads or edits, no web) and no other MCP servers.
+if [ "$1" = claude ]; then
+  shift
+  cd "$d" && exec claude --tools "" --mcp-config "$d/.mcp.json" --strict-mcp-config --allowedTools "mcp__ctrlz" "$@"
+fi
+
 exec node --env-file="$d/.env" "$d/src/cli.ts" "$@"

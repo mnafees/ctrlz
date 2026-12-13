@@ -7,7 +7,10 @@
 //   snap            the step the latest snapshot was taken at
 //   base            (branches) the step main was at when the branch left it
 //   dirty           a failed statement committed part of its work; the log no longer describes the data
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as archil from "disk";
 import type { Sandbox } from "disk";
 
@@ -50,12 +53,44 @@ function checkName(name: string) {
     throw new Error(`bad branch name "${name}": use a-z and 0-9, separated by single dashes`);
 }
 
+// Activity feed for `ctrlz watch`: one JSON line when something starts, one when it ends.
+// Any process using this module (CLI, agent, MCP server) appends to the same file.
+export const EVENTS = fileURLToPath(new URL("../.ctrlz/events.jsonl", import.meta.url));
+let seq = 0;
+function emit(event: Record<string, unknown>) {
+  try {
+    appendFileSync(EVENTS, JSON.stringify({ t: Date.now(), ...event }) + "\n");
+  } catch {
+    // The feed is best-effort; a missing or unwritable file must never fail a database operation.
+  }
+}
+async function traced<R>(what: string, fn: () => Promise<R>, note?: (result: R) => string | undefined): Promise<R> {
+  const id = `${process.pid}-${++seq}`;
+  const t = performance.now();
+  emit({ id, what });
+  try {
+    const result = await fn();
+    emit({ id, what, ms: ms(t), ok: true, note: note?.(result) });
+    return result;
+  } catch (e) {
+    emit({ id, what, ms: ms(t), ok: false, note: (e instanceof Error ? e.message : String(e)).replace(/\s+/g, " ").slice(0, 200) });
+    throw e;
+  }
+}
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 140);
+
 // One operation at a time. Forking pauses the source, and steps are numbered by counting files,
 // so two operations on the same database must never interleave (agents issue tool calls in parallel).
 let queue: Promise<unknown> = Promise.resolve();
-function locked<A extends unknown[], R>(fn: (...args: A) => Promise<R>) {
+function locked<A extends unknown[], R>(
+  fn: (...args: A) => Promise<R>,
+  describe?: (...args: A) => string, // given for operations worth showing in the activity feed
+  note?: (result: R) => string | undefined,
+) {
   return (...args: A): Promise<R> => {
-    const run = queue.then(() => parking).then(() => fn(...args));
+    const run = queue
+      .then(() => parking)
+      .then(() => (describe ? traced(describe(...args), () => fn(...args), note) : fn(...args)));
     queue = run.catch(() => {});
     return run;
   };
@@ -109,14 +144,17 @@ const steps = async (sb: Sandbox) => Number(await sh(sb, "ls log | wc -l"));
  * Fork src. A running source is paused for the snapshot and resumed afterwards, so wait for it to be back.
  * With wait: false the child is returned while it is still booting.
  */
-async function fork(src: Sandbox, name: string, wait = true) {
-  const wasRunning = src.status === "running";
-  const child = await src.fork({ name: PREFIX + name, wait });
-  if (wasRunning) {
-    await src.refresh();
-    await awaitRunning(src);
-  }
-  return child;
+async function fork(src: Sandbox, name: string, opts: { wait?: boolean; from?: string } = {}) {
+  return traced(`archil fork ${src.name} -> ${PREFIX}${name}`, async () => {
+    const wasRunning = src.status === "running";
+    // The "from" label records a branch's parent on the sandbox itself ("@" is not a legal label character, so it is stored as "."). A snapshot passes none and keeps its branch's.
+    const child = await src.fork({ name: PREFIX + name, wait: opts.wait ?? true, ...(opts.from && { labels: { from: opts.from.replace("@", ".") } }) });
+    if (wasRunning) {
+      await src.refresh();
+      await awaitRunning(src);
+    }
+    return child;
+  });
 }
 
 /** Snapshot the database unless one already exists for its current step. */
@@ -127,14 +165,13 @@ async function snapshot(sb: Sandbox, name: string) {
   await sh(sb, `echo ${n} > snap`);
   let child: Sandbox;
   try {
-    child = await fork(sb, `${name}--${n}`, false);
+    child = await fork(sb, `${name}--${n}`, { wait: false });
   } catch (e) {
     await sh(sb, snap ? `echo ${snap} > snap` : "rm -f snap").catch(() => {});
     throw e;
   }
   // The data is captured once fork() returns. Booting and pausing the child only stops it billing.
-  parking = awaitRunning(child)
-    .then(() => child.pause())
+  parking = traced(`archil pause ${child.name}`, () => awaitRunning(child).then(() => child.pause()))
     .then(
       () => {},
       (e) => console.error(`ctrlz: warning: snapshot ${name}@${n} exists but could not be paused: ${e instanceof Error ? e.message : e}`),
@@ -155,15 +192,14 @@ async function tracked(name: string, query: string) {
 const cap = (s: string) => (s.length > MAX_OUTPUT ? s.slice(0, MAX_OUTPUT) + `\n... truncated, ${s.length} bytes total` : s);
 
 /** Create the main database. Runs seedFile (a .sql file) if given; the seeded state is step 0. */
-export const init = locked(async (seedFile?: string) => {
+export const init = locked<[seedFile?: string], void>(async (seedFile) => {
   if (await find("main")) throw new Error("main already exists");
   const seed = seedFile && (await readFile(seedFile, "utf8"));
-  const sb = await archil.createSandbox({
-    name: PREFIX + "main",
-    baseImage: "postgres:17",
-    vcpuCount: 2,
-    memSizeMiB: 4096,
-  });
+  mkdirSync(dirname(EVENTS), { recursive: true });
+  writeFileSync(EVENTS, ""); // a new main starts a new activity feed
+  const sb = await traced(`archil create sandbox ${PREFIX}main`, () =>
+    archil.createSandbox({ name: PREFIX + "main", baseImage: "postgres:17", vcpuCount: 2, memSizeMiB: 4096 }),
+  );
   // ponytail: local trust auth. Safe while no port is exposed; add passwords before exposing 5432.
   // ctrlz_ro can read everything and write nothing; it is how main is queried outside promote().
   await sh(
@@ -175,7 +211,7 @@ export const init = locked(async (seedFile?: string) => {
      && psql -X -U postgres -q -c "create role ctrlz_ro login in role pg_read_all_data"`.replace(/\n\s*/g, " "),
   );
   if (seed) await sh(sb, `${PSQL} -q -c "$SQL"`, { SQL: seed });
-});
+}, (seedFile) => `init main${seedFile ? ` with ${seedFile}` : ""}`);
 
 /**
  * Create a branch. `from` is "main", another branch, or "<name>@<step>" for the state
@@ -195,12 +231,12 @@ export const branch = locked(async (name: string, from: string = "main"): Promis
   if (!src) throw new Error(`no snapshot of "${parent}" at step ${step}`);
 
   const t = performance.now();
-  const child = await fork(src, name);
+  const child = await fork(src, name, { from });
   await sh(child, `pg_isready -q -t 5 || ${START}`);
   // A branch off main starts its own history. A branch off a branch keeps its parent's, so promote replays both.
   if (parent === "main") await sh(child, `rm -rf log snap dirty && mkdir log && echo ${step} > base`);
   return ms(t);
-});
+}, (name, from = "main") => `branch ${name} from ${from}`);
 
 /**
  * Run SQL and return psql's output (capped at 4 KB).
@@ -212,7 +248,7 @@ export const sql = locked(async (name: string, query: string): Promise<string> =
     return cap(await sh(await up("main"), `psql -X -U ctrlz_ro -d app -v ON_ERROR_STOP=1 -c "$SQL" 2>&1`, { SQL: query }));
   const { out, step } = await tracked(name, query);
   return step ? `${out}\n-- recorded as step ${step} of ${name}` : out;
-});
+}, (name, query) => `sql ${name}: ${oneLine(query)}`, (out) => out.match(/-- recorded as (step \d+)/)?.[1]);
 
 /** The recorded steps of a database: the first 200 bytes of each statement, in order. */
 export const log = locked(async (name: string): Promise<string[]> => {
@@ -239,7 +275,7 @@ export const promote = locked(async (name: string): Promise<number> => {
   const bundle = await sh(b, `for f in log/*.sql; do cat "$f"; printf '\\n;\\n'; done`);
   await tracked("main", bundle);
   return count;
-});
+}, (name) => `promote ${name} to main`, (count) => `${count} steps`);
 
 export const list = locked(async () => {
   const all = await archil.listSandboxes({ namePrefix: PREFIX });
@@ -248,16 +284,18 @@ export const list = locked(async () => {
     .map((sb) => {
       const [name = "", step] = sb.name.slice(PREFIX.length).split("--");
       return step === undefined
-        ? { name, kind: "branch", status: sb.status as string }
-        : { name: `${name}@${step}`, kind: "snapshot", status: sb.status as string };
+        ? { name, kind: "branch", status: sb.status as string, from: (sb.labels?.from ?? "").replace(".", "@") }
+        : { name: `${name}@${step}`, kind: "snapshot", status: sb.status as string, from: "" };
     });
 });
 
 async function remove(sbs: Sandbox[]) {
   // Newest first: a sandbox that still has forks cannot be deleted.
   for (const sb of sbs.sort((a, b) => +b.createdAt - +a.createdAt)) {
-    if (sb.status !== "stopped") await sb.stop();
-    await sb.delete();
+    await traced(`archil delete ${sb.name}`, async () => {
+      if (sb.status !== "stopped") await sb.stop();
+      await sb.delete();
+    });
   }
   return sbs.length;
 }
@@ -271,7 +309,11 @@ export const rm = locked(async (name: string) => {
   );
   if (!mine.length) throw new Error(`no branch "${name}"`);
   await remove(mine);
-});
+}, (name) => `rm ${name}`);
 
 /** Delete every ctrlz sandbox. */
-export const destroy = locked(async () => remove(await archil.listSandboxes({ namePrefix: PREFIX })));
+export const destroy = locked(
+  async () => remove(await archil.listSandboxes({ namePrefix: PREFIX })),
+  () => "destroy",
+  (count) => `${count} sandboxes`,
+);

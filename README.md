@@ -1,25 +1,87 @@
 # ctrlz
 
-Ctrl+Z for Postgres. Branch a live database, rewind to any earlier step, promote what works.
+Undo for Postgres.
 
-Runs on [Archil](https://archil.com) sandboxes. Includes an agent that can only change `main` through a branch.
+ctrlz runs Postgres inside an [Archil](https://archil.com) sandbox and uses Archil's sandbox forking to copy the whole running database in a few seconds. You work on the copy, or you let an AI agent work on it. Every change to a copy is recorded, so you can go back to how it looked before any of them. When you like the result, ctrlz replays those changes on the real database in one transaction.
 
-## Install
+I built it for the Archil Holiday Hackathon. I wanted to let Claude run migrations on a database without giving it any way to wreck that database.
 
-Requires Node 24+ and an Archil API key (Developer plan or above).
+```mermaid
+flowchart LR
+  M0[("main@0")] -->|"branch tidy"| T0("tidy@0")
+  T0 -->|"step 1: create index"| T1("tidy@1")
+  T1 -->|"step 2: delete orders"| T2("tidy@2")
+  T1 -->|"branch retry --from tidy@1"| R1("retry@1")
+  R1 -->|"promote retry"| M1[("main@1")]
+  M0 -.->|"replays step 1 in one transaction"| M1
+```
+
+In that picture the delete in step 2 was a mistake. `retry` starts from the branch as it was after step 1, and only step 1 ends up on `main`.
+
+## Setup
+
+You need Node 24 or newer and an Archil API key on the Developer plan or above.
 
 ```bash
 git clone https://github.com/mnafees/ctrlz && cd ctrlz
 npm install
-cp .env.example .env   # set ARCHIL_API_KEY and ARCHIL_REGION
+cp .env.example .env   # put your ARCHIL_API_KEY and ARCHIL_REGION in here
+./ctrlz init seed.sql  # starts main with a demo database of 1M users
 ```
 
-## Usage
+Every running branch is a running sandbox and costs money. Run `./ctrlz destroy` when you're done.
+
+## Let Claude use it
 
 ```
-$ ./ctrlz init seed.sql
-main is up
+$ ./ctrlz claude
+```
 
+This opens your usual Claude Code, on your usual login, but with its built-in tools switched off. It can't run shell commands, read or edit files, or browse. All it has is five ctrlz tools: `create_branch`, `run_sql`, `list_branches`, `discard_branch` and `promote`.
+
+Then ask it for something:
+
+```
+> On a branch, add an index on orders(total_cents), then delete orders under 1010 cents.
+  Then go back to just after the index and promote that.
+```
+
+Claude can read `main` but can't write to it. The only way a change reaches `main` is `promote`, and `promote` takes a branch name, not SQL. So anything that lands on `main` has already run on a branch.
+
+`./ctrlz agent "<task>"` does the same thing without the chat: it runs one task and exits. Other MCP clients can connect to `./ctrlz mcp`, and there's a `.mcp.json` in the repo for that, but those clients keep their own tools.
+
+## Watch it happen
+
+Open a second terminal:
+
+```
+$ ./ctrlz watch
+
+ ctrlz  aws-eu-west-1   3 running · 3 paused   q to quit
+
+ ARCHIL SANDBOXES
+ ● main                           running                          snapshots @0
+ └─ ● tidy                        running   from main              snapshots @0 @1
+    └─ ● retry                    running   from tidy@1
+
+ ACTIVITY
+ 23:52:34 ✓ branch tidy from main                                                         4609 ms
+ 23:52:34 ✓    archil fork ctrlz-main -> ctrlz-tidy                                       3482 ms
+ 23:52:43 ✓ sql tidy: delete from orders where total_cents < 1010                 step 1  3197 ms
+ 23:52:44 ✓    archil fork ctrlz-tidy -> ctrlz-tidy--0                                    2269 ms
+ 23:52:46 ✓    archil pause ctrlz-tidy--0                                                 1303 ms
+ 23:53:00 ✓ branch retry from tidy@1                                                      2556 ms
+ 23:53:01 ✓    archil fork ctrlz-tidy--1 -> ctrlz-retry                                   1250 ms
+ 23:53:08 ✓ sql retry: create index on orders(total_cents)                         step 2  648 ms
+```
+
+The top half is the list of sandboxes on Archil, arranged by which one was forked from which. The bottom half is what ctrlz is doing right now, with the Archil calls behind each operation indented under it.
+
+## Use it by hand
+
+You don't need Claude for any of this.
+
+```
 $ ./ctrlz branch demo
 branch demo ready in 6466 ms
 
@@ -42,25 +104,9 @@ $ ./ctrlz promote undo
 promoted 1 steps to main
 ```
 
-`main` is read-only. It changes only through `promote`, which replays a branch's steps in one transaction and snapshots `main` first. `--from main@0` is `main` before the first promote.
+`main` gets a snapshot before every promote, so `--from main@0` gives you `main` as it was before the first one.
 
-## Agent
-
-```
-$ ./ctrlz agent "$(cat demo-task.txt)"
-  ✓ run_sql main: select table_name, column_name, data_type, is_nullable from ... (501 ms)
-  ✓ create_branch email-fix (4799 ms)
-  ✓ run_sql email-fix: create temp table m as select id, first_value(id) over ... (3668 ms)  [step 1]
-  ✓ run_sql email-fix: alter table users alter column email set not null; create ... (4997 ms)  [step 2]
-  ✓ run_sql email-fix: select count(*), sum(total_cents) from orders; (4093 ms)
-  ✓ promote email-fix (6331 ms)
-  ✓ run_sql main: select count(*), count(distinct lower(email)), ... (571 ms)
-done in 47 s, 10 turns
-```
-
-Claude with four tools: `create_branch`, `run_sql`, `discard_branch`, `promote`. No shell, no file access. Uses your Claude Code login, or `ANTHROPIC_API_KEY` if set.
-
-## Commands
+All the commands:
 
 ```
 ctrlz init [seed.sql]            create the main database
@@ -70,49 +116,68 @@ ctrlz log <branch>               show the recorded steps of a branch
 ctrlz promote <branch>           replay a branch's steps on main, in one transaction
 ctrlz ls                         list branches and snapshots
 ctrlz rm <name>                  delete a branch
-ctrlz agent "<task>"             let the agent do a task, rehearsed on branches
+ctrlz agent "<task>"             let the built-in agent do a task, rehearsed on branches
+ctrlz claude [args]              Claude Code with the ctrlz tools and nothing else
+ctrlz mcp                        serve the tools over MCP, for any MCP client
+ctrlz watch                      live view of the sandboxes and what is being done to them
 ctrlz destroy                    delete everything, including main
 ```
 
-Running branches are billed as sandboxes. `ctrlz destroy` when done.
-
 ## How it works
 
-Postgres 17 runs in an Archil sandbox with its data on the sandbox's root disk.
+Postgres 17 runs in an Archil sandbox, and its data directory sits on the sandbox's root disk, which is an Archil disk.
 
-| | |
-|---|---|
-| branch | `sandbox.fork()`: Archil checkpoints and branches the disk, memory included, so the fork is a running Postgres |
-| snapshot | a paused fork, taken before each change to a branch |
-| step | a statement that changed data, stored on the database's own disk so forks carry their history |
-| promote | replays the branch's steps on `main` in one transaction |
+A branch is `sandbox.fork()`. Archil checkpoints the disk, makes a writable branch of it, and brings the machine's memory along. What comes back is a second Postgres that is already running with the same data. Nothing gets restored or replayed.
 
-A statement counts as a step if the last committed transaction id or any sequence moved while it ran. Reads are not steps.
+A snapshot is the same fork, paused straight away. A paused sandbox keeps its disk and memory but isn't billed for compute. ctrlz takes one before each change to a branch, and rewinding is just forking that paused snapshot.
 
-`promote` refuses a branch if `main` changed since it was forked, or if a failed statement committed part of its work.
+```mermaid
+sequenceDiagram
+  participant C as Claude
+  participant Z as ctrlz
+  participant A as Archil
+  participant P as Postgres in the sandbox
+  C->>Z: run_sql on branch tidy
+  Z->>A: fork the tidy sandbox
+  A-->>Z: snapshot tidy@1, paused in the background
+  Z->>P: run the statement
+  P-->>Z: DELETE 223
+  Z->>P: did a transaction commit or a sequence move?
+  Z-->>C: output, recorded as step 2
+```
 
-Timings on a 1M-row database, 2 vCPU / 4 GiB:
+To decide whether a statement was a change, ctrlz doesn't parse the SQL. It asks Postgres for the last committed transaction id and the state of the sequences before and after. If either moved, the statement becomes a step. A plain `select` doesn't move them, so reads aren't steps.
+
+Each database keeps its list of steps on its own disk. A fork or a snapshot therefore carries exactly the steps that its data contains, and I don't need a separate place to track that.
+
+`promote` will refuse a branch in two cases. One is when `main` has changed since the branch was forked. The other is when a statement failed on the branch after committing part of its work, because then the list of steps no longer matches the data.
+
+Rough timings on the demo database, on a 2 vCPU / 4 GiB sandbox:
 
 | | |
 |---|---|
 | branch from `main` | 3 to 7 s |
-| branch from a snapshot | 1.5 to 2 s |
-| snapshot overhead per change | 3 to 4 s |
+| branch from a snapshot | 1.5 to 2.5 s |
+| extra time per change, for the snapshot | about 3 s |
 
-## Limits
+## What it doesn't do
 
-- No merge. If `main` moved, redo the branch.
-- `--from main@N` gives a branch, not a new `main`.
-- One writer per branch.
-- `create index concurrently` and other non-transactional statements cannot be promoted.
-- Data lives on the sandbox root disk. Deleting `main` deletes the database.
-- Local trust auth, no exposed port.
+- There's no merge. If `main` moved while you were on a branch, you redo the branch.
+- Rewinding `main` gives you a branch with the old data. It doesn't replace `main`.
+- Two processes writing to the same branch at once will step on each other.
+- You can't delete a branch while another branch forked from it still exists.
+- Statements that can't run inside a transaction, like `create index concurrently`, can't be promoted.
+- The data lives on the sandbox's root disk. Delete the `main` sandbox and the database is gone.
+- Postgres trusts local connections without a password. That's fine only because no port is exposed.
+- I've only tried it on the 1M-row demo database.
 
-## Test
+## Tests
 
 ```bash
-npm test   # ~90 s against real sandboxes; refuses to run if main exists
+npm test
 ```
+
+This takes about 90 seconds and runs against real sandboxes. It makes its own `main`, so it won't start if you already have one.
 
 ## License
 

@@ -8,7 +8,10 @@ const USAGE = `usage:
   ctrlz promote <branch>           replay a branch's steps on main, in one transaction
   ctrlz ls                         list branches and snapshots
   ctrlz rm <name>                  delete a branch
-  ctrlz agent "<task>"             let the agent do a task, rehearsed on branches
+  ctrlz agent "<task>"             let the built-in agent do a task, rehearsed on branches
+  ctrlz claude [args]              Claude Code with the ctrlz tools and nothing else
+  ctrlz mcp                        serve the tools over MCP, for any MCP client
+  ctrlz watch                      live view of the sandboxes and what is being done to them
   ctrlz destroy                    delete everything, including main`;
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -47,6 +50,23 @@ try {
       break;
     case "agent":
       await (await import("./agent.ts")).run(need(args[0], "task"));
+      break;
+    case "mcp": {
+      // stdout carries the protocol from here on; nothing else may print to it.
+      const { createSdkMcpServer } = await import("@anthropic-ai/claude-agent-sdk");
+      const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+      const { INSTRUCTIONS, tools } = await import("./tools.ts");
+      const server = createSdkMcpServer({ name: "ctrlz", instructions: INSTRUCTIONS, tools: tools().tools });
+      const transport = new StdioServerTransport();
+      await server.instance.connect(transport);
+      await new Promise<void>((resolve) => {
+        transport.onclose = resolve;
+        process.stdin.on("end", resolve);
+      });
+      break;
+    }
+    case "watch":
+      await (await import("./watch.ts")).watch();
       break;
     case "destroy":
       console.log(`deleted ${await ctrlz.destroy()} sandboxes`);

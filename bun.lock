@@ -6,6 +6,7 @@
       "name": "nafdb",
       "dependencies": {
         "@anthropic-ai/claude-agent-sdk": "^0.3.337",
+        "@modelcontextprotocol/sdk": "1.32.2",
         "disk": "^1.19.2",
         "zod": "^4.6.7",
       },
