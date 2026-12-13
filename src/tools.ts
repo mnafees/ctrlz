@@ -79,7 +79,7 @@ export function tools(print: (line: string) => void = () => {}) {
       ),
       tool(
         "promote",
-        "Apply a branch to main: replays the branch's recorded steps, in order, in one transaction. main is snapshotted first.",
+        "Apply a branch to main: replays the branch's recorded steps, in order, in one transaction. This changes the real database. Before calling it, tell the user exactly what will change on main.",
         { branch: z.string() },
         ({ branch }) => timed(`promote ${branch}`, async () => `promoted ${await ctrlz.promote(branch)} steps to main`),
       ),

@@ -4,9 +4,12 @@ d="$(cd "$(dirname "$0")" && pwd)"
 
 # `ctrlz claude`: Claude Code with the ctrlz tools and nothing else.
 # No built-in tools (no shell, no file reads or edits, no web) and no other MCP servers.
+# Branch work runs without asking. promote is left out of the allow list and the session is
+# in manual permission mode, so Claude Code stops and asks you before anything reaches main.
 if [ "$1" = claude ]; then
   shift
-  cd "$d" && exec claude --tools "" --mcp-config "$d/.mcp.json" --strict-mcp-config --allowedTools "mcp__ctrlz" "$@"
+  cd "$d" && exec claude --tools "" --mcp-config "$d/.mcp.json" --strict-mcp-config --permission-mode manual \
+    --allowedTools "mcp__ctrlz__create_branch,mcp__ctrlz__run_sql,mcp__ctrlz__list_branches,mcp__ctrlz__discard_branch" "$@"
 fi
 
 exec node --env-file="$d/.env" "$d/src/cli.ts" "$@"

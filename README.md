@@ -48,6 +48,8 @@ Then ask it for something:
 
 Claude can read `main` but can't write to it. The only way a change reaches `main` is `promote`, and `promote` takes a branch name, not SQL. So anything that lands on `main` has already run on a branch.
 
+Branch work runs without asking you. `promote` doesn't: Claude Code stops and asks for your approval first, so nothing reaches `main` unless you say yes.
+
 `./ctrlz agent "<task>"` does the same thing without the chat: it runs one task and exits. Other MCP clients can connect to `./ctrlz mcp`, and there's a `.mcp.json` in the repo for that, but those clients keep their own tools.
 
 ## Watch it happen
@@ -162,6 +164,7 @@ Rough timings on the demo database, on a 2 vCPU / 4 GiB sandbox:
 
 ## What it doesn't do
 
+- Only `ctrlz claude` asks before a promote. `ctrlz agent` runs unattended and promotes on its own, and other MCP clients follow their own permission settings.
 - There's no merge. If `main` moved while you were on a branch, you redo the branch.
 - Rewinding `main` gives you a branch with the old data. It doesn't replace `main`.
 - Two processes writing to the same branch at once will step on each other.
